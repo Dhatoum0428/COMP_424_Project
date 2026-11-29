@@ -11,6 +11,43 @@ TIME_BUDGET = 1.5
 LINE_SCORE = [0, 1, 10, 100, 0]
 FULL = 0xFFFF               # all 16 cells, as a bitmask (bit r * 4 + c = cell (r, c))
 
+class SearchTimeout(Exception):
+    pass
+
+def search_root(eng, lines, depth, player, opponent, deadline, first_move=None):
+    moves = eng.moves(player)
+    if first_move in moves:
+        moves.remove(first_move)
+        moves.insert(0, first_move)
+
+    best_move = moves[0]
+    best_score = -float('inf')
+    alpha, beta = -float('inf'), float('inf')
+
+    for move in moves:
+        if time.perf_counter() > deadline:
+            raise SearchTimeout
+        eng.play(player, move)
+        winner = eng.winner(player)
+        if winner == player:
+            eng.undo(player, move)
+            return move, 10000 + depth
+        elif winner == opponent:
+            score = -10000 - depth
+        else:
+            try:
+                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline)
+            except SearchTimeout:
+                eng.undo(player, move)
+                raise
+        eng.undo(player, move)
+
+        if score > best_score:
+            best_score = score
+            best_move = move
+        alpha = max(alpha, best_score)
+
+    return best_move, best_score
 
 def line_masks(length):
     """Return every line of `length` cells as a bitmask, in the order of helpers.LINES."""
@@ -214,7 +251,9 @@ def evaluate(eng, lines, player, opponent):
     return score
 
 
-def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent):
+def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, deadline):
+    if time.perf_counter() > deadline:
+        raise SearchTimeout
     if depth == 0:
         return evaluate(eng, lines, player, opponent)
 
@@ -235,7 +274,7 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent):
             elif winner == opponent:
                 score = -10000 - depth
             else:
-                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent)
+                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline)
             eng.undo(mover, move)
 
             if score > best:
@@ -255,7 +294,7 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent):
             elif winner == opponent:
                 score = -10000 - depth
             else:
-                score = alphabeta(eng, lines, depth-1, alpha, beta, True, player, opponent)
+                score = alphabeta(eng, lines, depth-1, alpha, beta, True, player, opponent, deadline)
             eng.undo(mover, move)
 
             if score < best:
@@ -301,28 +340,18 @@ class StudentAgent(Agent):
         # The Engine respects both. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
         eng = Engine(board, reserves, self.allow_moves, self.win)
         lines = open_lines(eng, self.all_lines)
+        deadline = start + TIME_BUDGET
 
-        depth = 2
-
-        moves = eng.moves(player)
-        best_move = moves[0]
-        best_score = -float('inf')
-        alpha, beta = -float('inf'), float('inf')
-
-        for move in moves:
-            eng.play(player, move)
-            winner = eng.winner(player)
-            if winner == player:
-                return Engine.to_move(move)
-            elif winner == opponent:
-                score = -10000 - depth
-            else:
-                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent)
-            eng.undo(player, move)
-
-            if score > best_score:
-                best_score = score
-                best_move = move
-            alpha = max(alpha, best_score)
+        best_move = eng.moves(player)[0]
+        depth = 1
+        while depth <= 20:
+            try:
+                move, score = search_root(eng, lines, depth, player, opponent, deadline, best_move)
+            except SearchTimeout:
+                break
+            best_move = move
+            if score >= 9000:
+                break
+            depth += 1
 
         return Engine.to_move(best_move)
