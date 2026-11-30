@@ -22,7 +22,7 @@ class SearchTimeout(Exception):
     pass
 
 def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=None):
-    moves = eng.moves(player)
+    moves = order_moves(eng, lines, player, eng.moves(player))
     if first_move in moves:
         moves.remove(first_move)
         moves.insert(0, first_move)
@@ -167,9 +167,9 @@ class Engine:
                 | r[5] << 106 | player << 108)
 
     def moves(self, player):
-        """Return every legal move of `player` as (src, dest, size) tuples, in the same order
-        as helpers.get_valid_moves: placements S, M, L by cell, then board moves by source
-        cell and destination cell."""
+        """Return every legal move of `player` as (src, dest, size) tuples: placements L, M, S
+        by cell (larges first, for move ordering), then board moves by source cell and
+        destination cell."""
         o = self.occ
         base = 0 if player == PLAYER_1 else 3
         L = o[2] | o[5]
@@ -181,7 +181,7 @@ class Engine:
         out = []
         append = out.append
         res = self.res
-        for s in (SMALL, MEDIUM, LARGE):
+        for s in (LARGE, MEDIUM, SMALL):
             if res[base + s] > 0:
                 m = dest_ok[s]
                 while m:
@@ -240,6 +240,40 @@ class Engine:
 def open_lines(eng, all_lines):
     """Return the lines that do not pass through the obstacle (the others can never be won)."""
     return tuple(m for m in all_lines if m & ~eng.free & FULL == 0)
+
+
+def order_moves(eng, lines, mover, moves):
+    """Return `moves` reordered so the likely best moves come first:
+    1. moves into a winning cell: the one missing cell of a line where `mover` has all others;
+    2. blocking moves: into the missing cell of the other player's such line, or onto one of
+       their pieces in it (covering it breaks the line);
+    3. every other move, in the order eng.moves() gave (larges first).
+    Ordering never changes the result of the search, only how fast it finds cutoffs:
+    a move that looks like a win or a block is still checked by the search.
+    """
+    t1, t2 = eng.tops()
+    mine, theirs = (t1, t2) if mover == PLAYER_1 else (t2, t1)
+    win_cells = 0
+    block_cells = 0
+    for m in lines:
+        gap = m & ~mine
+        if gap and not gap & (gap - 1):       # exactly one cell missing for me
+            win_cells |= gap
+        gap = m & ~theirs
+        if gap and not gap & (gap - 1):       # exactly one cell missing for them
+            block_cells |= m                  # the gap, and their pieces I could cover
+    if not (win_cells or block_cells):
+        return moves                          # nothing urgent: keep the order
+    wins, blocks, rest = [], [], []
+    for mv in moves:
+        b = 1 << mv[1]
+        if b & win_cells:
+            wins.append(mv)
+        elif b & block_cells:
+            blocks.append(mv)
+        else:
+            rest.append(mv)
+    return wins + blocks + rest
 
 
 def wins_now(eng, lines, mover, me, them, all_l, all_ml):
@@ -356,7 +390,8 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
     if not moves:
         return -10000 if maximizing else 10000
 
-    # 2. Try the stored best move first.
+    # 2. Order the moves: wins, then blocks, then the rest; the stored best move goes first.
+    moves = order_moves(eng, lines, mover, moves)
     if tt_move in moves:
         moves.remove(tt_move)
         moves.insert(0, tt_move)
