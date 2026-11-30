@@ -15,11 +15,13 @@ COVER_S = (0, 2, 10, 45, 0)       # a small
 COVER_M = (0, 1, 5, 25, 0)        # a medium
 TOP = (3, 6, 12)            # value of a top piece, by size
 FULL = 0xFFFF               # all 16 cells, as a bitmask (bit r * 4 + c = cell (r, c))
+EXACT, LOWER, UPPER = 0, 1, 2   # transposition table: the stored score is exact / a lower bound / an upper bound
+TT_MAX = 300_000                # entries kept before the table is cleared (memory stays far below 500 MB)
 
 class SearchTimeout(Exception):
     pass
 
-def search_root(eng, lines, depth, player, opponent, deadline, first_move=None):
+def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=None):
     moves = eng.moves(player)
     if first_move in moves:
         moves.remove(first_move)
@@ -41,7 +43,7 @@ def search_root(eng, lines, depth, player, opponent, deadline, first_move=None):
             score = -10000 - depth
         else:
             try:
-                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline)
+                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline, tt)
             except SearchTimeout:
                 eng.undo(player, move)
                 raise
@@ -321,7 +323,13 @@ def evaluate(eng, lines, player, opponent, mover):
     return score
 
 
-def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, deadline):
+def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, deadline, tt):
+    """Alpha-beta search with a transposition table.
+
+    tt maps eng.key(mover) -> (depth searched, score, EXACT/LOWER/UPPER, best move).
+    A stored score is reused only if it was searched at least as deep as needed now;
+    the stored best move is always tried first.
+    """
     if time.perf_counter() > deadline:
         raise SearchTimeout
     if depth == 0:
@@ -329,10 +337,32 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
 
     mover = player if maximizing else opponent
 
+    # 1. Look the position up.
+    key = eng.key(mover)
+    tt_move = None
+    entry = tt.get(key)
+    if entry is not None:
+        e_depth, e_score, e_flag, tt_move = entry
+        if e_depth >= depth:
+            if e_flag == EXACT:
+                return e_score
+            if e_flag == LOWER and e_score >= beta:
+                return e_score
+            if e_flag == UPPER and e_score <= alpha:
+                return e_score
+
     moves = eng.moves(mover)
 
     if not moves:
         return -10000 if maximizing else 10000
+
+    # 2. Try the stored best move first.
+    if tt_move in moves:
+        moves.remove(tt_move)
+        moves.insert(0, tt_move)
+
+    alpha0, beta0 = alpha, beta       # the window before the search, to label the result
+    best_move = moves[0]
 
     if maximizing:
         best = -float('inf')
@@ -344,15 +374,15 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
             elif winner == opponent:
                 score = -10000 - depth
             else:
-                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline)
+                score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline, tt)
             eng.undo(mover, move)
 
             if score > best:
                 best = score
+                best_move = move
             alpha = max(alpha, best)
             if alpha >= beta:
                 break
-        return best
 
     else:
         best = float('inf')
@@ -364,15 +394,25 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
             elif winner == opponent:
                 score = -10000 - depth
             else:
-                score = alphabeta(eng, lines, depth-1, alpha, beta, True, player, opponent, deadline)
+                score = alphabeta(eng, lines, depth-1, alpha, beta, True, player, opponent, deadline, tt)
             eng.undo(mover, move)
 
             if score < best:
                 best = score
+                best_move = move
             beta = min(beta, best)
             if alpha >= beta:
                 break
-        return best
+
+    # 3. Store the result with what kind of score it is.
+    if best <= alpha0:
+        flag = UPPER          # every move failed low: the true value is at most best
+    elif best >= beta0:
+        flag = LOWER          # a cutoff: the true value is at least best
+    else:
+        flag = EXACT
+    tt[key] = (depth, best, flag, best_move)
+    return best
 
 
 def opponent_can_win(eng, opponent):
@@ -397,6 +437,7 @@ class StudentAgent(Agent):
         self.allow_moves = bool(constants.ALLOW_MOVES)
         self.win = get_win_table(int(constants.WIN_LENGTH))
         self.all_lines = line_masks(int(constants.WIN_LENGTH))
+        self.tt = {}                      # transposition table, kept for the whole game
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -411,12 +452,14 @@ class StudentAgent(Agent):
         eng = Engine(board, reserves, self.allow_moves, self.win)
         lines = open_lines(eng, self.all_lines)
         deadline = start + TIME_BUDGET
+        if len(self.tt) > TT_MAX:
+            self.tt.clear()
 
         best_move = eng.moves(player)[0]
         depth = 1
         while depth <= 20:
             try:
-                move, score = search_root(eng, lines, depth, player, opponent, deadline, best_move)
+                move, score = search_root(eng, lines, depth, player, opponent, deadline, self.tt, best_move)
             except SearchTimeout:
                 break
             best_move = move
