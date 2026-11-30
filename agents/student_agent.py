@@ -8,7 +8,12 @@ import numpy as np
 import time
 
 TIME_BUDGET = 1.5
-LINE_SCORE = [0, 1, 10, 100, 0]
+WIN_SCORE = 10000
+# Value of a line by the number of our tops in it, when the strongest enemy top in the line is:
+OPEN_LINE = (0, 4, 16, 60, 0)     # none
+COVER_S = (0, 2, 10, 45, 0)       # a small
+COVER_M = (0, 1, 5, 25, 0)        # a medium
+TOP = (3, 6, 12)            # value of a top piece, by size
 FULL = 0xFFFF               # all 16 cells, as a bitmask (bit r * 4 + c = cell (r, c))
 
 class SearchTimeout(Exception):
@@ -235,19 +240,84 @@ def open_lines(eng, all_lines):
     return tuple(m for m in all_lines if m & ~eng.free & FULL == 0)
 
 
-def evaluate(eng, lines, player, opponent):
-    """For each line without the obstacle: +LINE_SCORE[mine] if the opponent has no top in it,
-    -LINE_SCORE[theirs] if we have none."""
-    t1, t2 = eng.tops()
-    me, them = (t1, t2) if player == PLAYER_1 else (t2, t1)
-    score = 0
+def wins_now(eng, lines, mover, me, them, all_l, all_ml):
+    """True if `mover`, who is to move, can complete a line with one move.
+
+    me, them: the tops of the mover and of the other player; all_l: cells with a large piece;
+    all_ml: cells with a medium or large piece. The test is exact: a move that lifts a piece is
+    replayed, because lifting may uncover a line of the other player, who would then win.
+    """
+    base = 0 if mover == PLAYER_1 else 3
+    res, occ = eng.res, eng.occ
     for m in lines:
-        mine = (me & m).bit_count()
-        theirs = (them & m).bit_count()
-        if theirs == 0:
-            score += LINE_SCORE[mine]
-        if mine == 0:
-            score -= LINE_SCORE[theirs]
+        if (me & m).bit_count() != m.bit_count() - 1:
+            continue
+        hole = m & ~me
+        if hole & all_l:
+            continue                          # nothing covers a large
+        small_ok = not hole & (all_ml | them)         # the hole is empty
+        medium_ok = not hole & all_ml                 # empty, or topped by a small
+        if (res[base + 2] or (medium_ok and res[base + 1])
+                or (small_ok and res[base])):
+            return True                       # a placement uncovers nothing
+        dest = hole.bit_length() - 1
+        # Any of my tops may move in, even one of the line if it hides another piece of mine.
+        cands = [(occ[base + 2] & me, LARGE)]
+        if medium_ok:
+            cands.append((occ[base + 1] & me & ~all_l, MEDIUM))
+        if small_ok:
+            cands.append((occ[base] & me & ~all_ml, SMALL))
+        for c, s in cands:
+            while c:
+                b = c & -c
+                c ^= b
+                mv = (b.bit_length() - 1, dest, s)
+                eng.play(mover, mv)
+                won = eng.winner(mover) == mover
+                eng.undo(mover, mv)
+                if won:
+                    return True
+    return False
+
+
+def evaluate(eng, lines, player, opponent, mover):
+    """Score the position for `player`, with `mover` to move.
+
+    1. If the mover has a winning move, the score is a proven win (WIN_SCORE).
+    2. Each line counts for a side unless it holds an enemy large, which cannot be covered.
+       The tables OPEN_LINE, COVER_S and COVER_M give its value.
+    3. Every top piece counts TOP[size].
+    """
+    o = eng.occ
+    all_l = o[2] | o[5]
+    all_ml = o[1] | o[4] | all_l
+    t1 = o[2] | (o[1] & ~all_l) | (o[0] & ~all_ml)
+    t2 = o[5] | (o[4] & ~all_l) | (o[3] & ~all_ml)
+    if player == PLAYER_1:
+        me, them, my_l, their_l = t1, t2, o[2], o[5]
+    else:
+        me, them, my_l, their_l = t2, t1, o[5], o[2]
+
+    if mover == player:
+        if wins_now(eng, lines, player, me, them, all_l, all_ml):
+            return WIN_SCORE
+    else:
+        if wins_now(eng, lines, opponent, them, me, all_l, all_ml):
+            return -WIN_SCORE
+
+    score = 0
+    mine_ml = me & all_ml
+    theirs_ml = them & all_ml
+    for m in lines:
+        a = me & m
+        b = them & m
+        if a and not b & their_l:
+            score += (OPEN_LINE if not b else COVER_M if b & theirs_ml else COVER_S)[a.bit_count()]
+        if b and not a & my_l:
+            score -= (OPEN_LINE if not a else COVER_M if a & mine_ml else COVER_S)[b.bit_count()]
+    k, j = (0, 3) if player == PLAYER_1 else (3, 0)
+    for s in range(NUM_SIZES):
+        score += TOP[s] * ((o[k + s] & me).bit_count() - (o[j + s] & them).bit_count())
     return score
 
 
@@ -255,7 +325,7 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
     if time.perf_counter() > deadline:
         raise SearchTimeout
     if depth == 0:
-        return evaluate(eng, lines, player, opponent)
+        return evaluate(eng, lines, player, opponent, player if maximizing else opponent)
 
     mover = player if maximizing else opponent
 
