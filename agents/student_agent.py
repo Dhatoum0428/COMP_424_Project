@@ -7,7 +7,8 @@ import constants
 import numpy as np
 import time
 
-TIME_BUDGET = 1.5
+TIME_BUDGET = 1.8
+REPEAT_PENALTY = 30
 WIN_SCORE = 10000
 # Value of a line by the number of our tops in it, when the strongest enemy top in the line is:
 OPEN_LINE = (0, 4, 16, 60, 0)     # none
@@ -21,7 +22,7 @@ TT_MAX = 300_000                # entries kept before the table is cleared (memo
 class SearchTimeout(Exception):
     pass
 
-def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=None):
+def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=None, history=None):
     moves = order_moves(eng, lines, player, eng.moves(player))
     if first_move in moves:
         moves.remove(first_move)
@@ -47,6 +48,10 @@ def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=No
             except SearchTimeout:
                 eng.undo(player, move)
                 raise
+            if history:
+                seen = history.get(eng.key(opponent), 0)
+                if seen and 0<= score < 9000:
+                    score -= REPEAT_PENALTY * seen
         eng.undo(player, move)
 
         if score > best_score:
@@ -473,6 +478,7 @@ class StudentAgent(Agent):
         self.win = get_win_table(int(constants.WIN_LENGTH))
         self.all_lines = line_masks(int(constants.WIN_LENGTH))
         self.tt = {}                      # transposition table, kept for the whole game
+        self.history = {}
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -494,12 +500,17 @@ class StudentAgent(Agent):
         depth = 1
         while depth <= 20:
             try:
-                move, score = search_root(eng, lines, depth, player, opponent, deadline, self.tt, best_move)
+                move, score = search_root(eng, lines, depth, player, opponent, deadline, self.tt, best_move, self.history)
             except SearchTimeout:
                 break
             best_move = move
             if score >= 9000:
                 break
             depth += 1
+
+        eng = Engine(board, reserves, self.allow_moves, self.win)
+        eng.play(player, best_move)
+        k = eng.key(opponent)
+        self.history[k] = self.history.get(k, 0) + 1
 
         return Engine.to_move(best_move)
