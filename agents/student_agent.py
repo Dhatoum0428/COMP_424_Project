@@ -23,6 +23,11 @@ class SearchTimeout(Exception):
     pass
 
 def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=None, history=None):
+    """Search `depth` plies from the root and return (best move, its score for `player`).
+
+    If time runs out, raise SearchTimeout(best move so far, number of moves fully searched):
+    the caller can still use a move that beat the previous best at this deeper depth.
+    """
     moves = order_moves(eng, lines, player, eng.moves(player))
     if first_move in moves:
         moves.remove(first_move)
@@ -31,10 +36,11 @@ def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=No
     best_move = moves[0]
     best_score = -float('inf')
     alpha, beta = -float('inf'), float('inf')
+    searched = 0                              # PARTIAL: moves whose score is complete at this depth
 
     for move in moves:
         if time.perf_counter() > deadline:
-            raise SearchTimeout
+            raise SearchTimeout(best_move, searched)        # PARTIAL
         eng.play(player, move)
         winner = eng.winner(player)
         if winner == player:
@@ -47,10 +53,10 @@ def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=No
                 score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline, tt)
             except SearchTimeout:
                 eng.undo(player, move)
-                raise
+                raise SearchTimeout(best_move, searched)    # PARTIAL
             if history:
                 seen = history.get(eng.key(opponent), 0)
-                if seen and 0<= score < 9000:
+                if seen and 0 <= score < 9000:
                     score -= REPEAT_PENALTY * seen
         eng.undo(player, move)
 
@@ -58,6 +64,7 @@ def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=No
             best_score = score
             best_move = move
         alpha = max(alpha, best_score)
+        searched += 1                         # PARTIAL
 
     return best_move, best_score
 
@@ -501,7 +508,9 @@ class StudentAgent(Agent):
         while depth <= 20:
             try:
                 move, score = search_root(eng, lines, depth, player, opponent, deadline, self.tt, best_move, self.history)
-            except SearchTimeout:
+            except SearchTimeout as t:
+                if t.args and t.args[1] >= 1 and t.args[0] != best_move:
+                    best_move = t.args[0]
                 break
             best_move = move
             if score >= 9000:
