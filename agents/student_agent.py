@@ -7,54 +7,57 @@ import constants
 import numpy as np
 import time
 
-TIME_BUDGET = 1.8
-REPEAT_PENALTY = 30
+TIME_BUDGET = 1.8 # seconds per move, under the step time limit
+REPEAT_PENALTY = 30 # discourages returning to positions already played
 WIN_SCORE = 10000
-# Value of a line by the number of our tops in it, when the strongest enemy top in the line is:
-OPEN_LINE = (0, 4, 16, 60, 0)     # none
-COVER_S = (0, 2, 10, 45, 0)       # a small
-COVER_M = (0, 1, 5, 25, 0)        # a medium
-TOP = (3, 6, 12)            # value of a top piece, by size
-FULL = 0xFFFF               # all 16 cells, as a bitmask (bit r * 4 + c = cell (r, c))
-EXACT, LOWER, UPPER = 0, 1, 2   # transposition table: the stored score is exact / a lower bound / an upper bound
-TT_MAX = 300_000                # entries kept before the table is cleared (memory stays far below 500 MB)
+# Value of a line by how many of our tops it holds (0-4), depending on the
+# strongest enemy top in that line: none / a small / a medium.
+OPEN_LINE = (0, 4, 16, 60, 0)
+COVER_S = (0, 2, 10, 45, 0)
+COVER_M = (0, 1, 5, 25, 0)
+TOP = (3, 6, 12)  # value of a visible top piece: small, medium, large
+
+# Bitboards: cell (r, c) is bit r * 4 + c, so a 16-bit int is a set of cells.
+FULL = 0xFFFF
+EXACT, LOWER, UPPER = 0, 1, 2 # transposition table score types
+TT_MAX = 300_000 # clear the table past this size to bound memory
 
 class SearchTimeout(Exception):
     pass
 
 def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=None, history=None):
-    """Search `depth` plies from the root and return (best move, its score for `player`).
+    """Search `depth` plies and return (best move, score).
 
-    If time runs out, raise SearchTimeout(best move so far, number of moves fully searched):
-    the caller can still use a move that beat the previous best at this deeper depth.
+    On timeout, raises SearchTimeout(best move so far, number of moves fully searched),
+    so the caller can still use a partial result from this depth.
     """
     moves = order_moves(eng, lines, player, eng.moves(player))
-    if first_move in moves:
+    if first_move in moves: # best move from the previous depth goes first
         moves.remove(first_move)
         moves.insert(0, first_move)
 
     best_move = moves[0]
     best_score = -float('inf')
     alpha, beta = -float('inf'), float('inf')
-    searched = 0                              # PARTIAL: moves whose score is complete at this depth
+    searched = 0
 
     for move in moves:
         if time.perf_counter() > deadline:
-            raise SearchTimeout(best_move, searched)        # PARTIAL
+            raise SearchTimeout(best_move, searched)
         eng.play(player, move)
         winner = eng.winner(player)
         if winner == player:
             eng.undo(player, move)
-            return move, 10000 + depth
+            return move, WIN_SCORE + depth
         elif winner == opponent:
-            score = -10000 - depth
+            score = -WIN_SCORE - depth
         else:
             try:
                 score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline, tt)
             except SearchTimeout:
                 eng.undo(player, move)
-                raise SearchTimeout(best_move, searched)    # PARTIAL
-            if history:
+                raise SearchTimeout(best_move, searched)
+            if history: # avoid repeating earlier positions
                 seen = history.get(eng.key(opponent), 0)
                 if seen and 0 <= score < 9000:
                     score -= REPEAT_PENALTY * seen
@@ -64,12 +67,12 @@ def search_root(eng, lines, depth, player, opponent, deadline, tt, first_move=No
             best_score = score
             best_move = move
         alpha = max(alpha, best_score)
-        searched += 1                         # PARTIAL
+        searched += 1
 
     return best_move, best_score
 
 def line_masks(length):
-    """Return every line of `length` cells as a bitmask, in the order of helpers.LINES."""
+    """Return every row, column and diagonal of `length` cells as a bitmask."""
     masks = []
     for r in range(BOARD_SIZE):
         for c in range(BOARD_SIZE):
@@ -84,15 +87,15 @@ def line_masks(length):
 
 
 def win_table(masks):
-    """Return a 65536-byte table: table[t] == 1 iff the cell set t contains a whole line.
+    """Precompute a lookup: table[cells] == 1 iff that set of cells contains a full line.
 
-    Every superset of each line is marked by walking the subsets of the line's complement.
+    A win check then becomes a single index instead of a loop over lines.
     """
     table = bytearray(1 << 16)
     for m in masks:
         comp = FULL & ~m
         sub = comp
-        while True:
+        while True: # mark every superset of the line
             table[m | sub] = 1
             if sub == 0:
                 break
@@ -100,28 +103,26 @@ def win_table(masks):
     return bytes(table)
 
 
-_WIN_TABLES = {}    # win_length -> table, built once per process by the first agent
+_WIN_TABLES = {} # built once per process, shared by all agents
 
 
 def get_win_table(length):
-    """Return the win table for `length` (3 or 4), building it on first use."""
     if length not in _WIN_TABLES:
         _WIN_TABLES[length] = win_table(line_masks(length))
     return _WIN_TABLES[length]
 
 
 class Engine:
-    """A Goblet Gobblers position with fast move generation, play/undo and win checks."""
+    """Game state as bitboards, with fast move generation, play/undo and win checks.
+
+    occ[0..2]: player 1's small/medium/large pieces; occ[3..5]: player 2's.
+    res: reserves in the same order. Moves are (src, dest, size), src = -1 for a placement.
+    """
 
     __slots__ = ("occ", "res", "free", "allow_moves", "win")
 
     def __init__(self, board, reserves, allow_moves, win):
-        """Build the position from the referee's numpy arrays.
-
-        Takes: board, reserves - the arrays passed to step().
-               allow_moves     - the ALLOW_MOVES rule flag.
-               win             - the table from get_win_table(WIN_LENGTH).
-        """
+        """Build the bitboards from the referee's numpy arrays."""
         occ = [0] * 6
         obstacle = 0
         rows = board.tolist()
@@ -145,7 +146,7 @@ class Engine:
         self.win = win
 
     def tops(self):
-        """Return (t1, t2): the cells whose top piece belongs to player 1 / player 2."""
+        """Return (t1, t2): cells whose visible top piece is player 1's / player 2's."""
         o = self.occ
         L = o[2] | o[5]
         ML = o[1] | o[4] | L
@@ -154,9 +155,11 @@ class Engine:
         return t1, t2
 
     def winner(self, last_mover):
-        """Return the winner right after `last_mover` moved (same rule as helpers.check_winner):
-        the opponent if it has a line (a lifted piece uncovered it), else last_mover if it has
-        one, else 0."""
+        """Return the winner after `last_mover` moved, or 0.
+
+        Same rule as helpers.check_winner: if lifting a piece reveals an opponent line,
+        the opponent wins even if the mover also has a line.
+        """
         t1, t2 = self.tops()
         w = self.win
         if last_mover == PLAYER_1:
@@ -172,23 +175,22 @@ class Engine:
         return 0
 
     def key(self, player):
-        """Return an int that identifies the whole position and the player to move."""
+        """Pack the whole position and the side to move into one int (transposition key)."""
         o, r = self.occ, self.res
         return (o[0] | o[1] << 16 | o[2] << 32 | o[3] << 48 | o[4] << 64 | o[5] << 80
                 | r[0] << 96 | r[1] << 98 | r[2] << 100 | r[3] << 102 | r[4] << 104
                 | r[5] << 106 | player << 108)
 
     def moves(self, player):
-        """Return every legal move of `player` as (src, dest, size) tuples: placements L, M, S
-        by cell (larges first, for move ordering), then board moves by source cell and
-        destination cell."""
+        """Return all legal moves: placements (larges first), then board moves if allowed."""
         o = self.occ
         base = 0 if player == PLAYER_1 else 3
         L = o[2] | o[5]
         ML = o[1] | o[4] | L
         SML = o[0] | o[3] | ML
         free = self.free
-        # dest_ok[s]: the cells a piece of size s may go to (top piece strictly smaller).
+        # dest_ok[s]: cells a piece of size s may go to (empty or topped by a smaller piece)
+
         dest_ok = (free & ~SML, free & ~ML, free & ~L)
         out = []
         append = out.append
@@ -196,7 +198,7 @@ class Engine:
         for s in (LARGE, MEDIUM, SMALL):
             if res[base + s] > 0:
                 m = dest_ok[s]
-                while m:
+                while m: # loop over set bits
                     b = m & -m
                     append((-1, b.bit_length() - 1, s))
                     m ^= b
@@ -205,13 +207,13 @@ class Engine:
         my_l = o[base + 2]
         my_m = o[base + 1] & ~L
         my_s = o[base] & ~ML
-        m = my_s | my_m | my_l                # my top pieces
+        m = my_s | my_m | my_l # my visible pieces, which may be moved
         while m:
             b = m & -m
             m ^= b
             src = b.bit_length() - 1
             s = LARGE if my_l & b else (MEDIUM if my_m & b else SMALL)
-            d = dest_ok[s]                    # never contains src: its top has size s
+            d = dest_ok[s]
             while d:
                 db = d & -d
                 append((src, db.bit_length() - 1, s))
@@ -219,7 +221,6 @@ class Engine:
         return out
 
     def play(self, player, mv):
-        """Play the legal move `mv` for `player`, in place."""
         src, dest, s = mv
         i = s if player == PLAYER_1 else 3 + s
         if src < 0:
@@ -229,7 +230,6 @@ class Engine:
             self.occ[i] ^= (1 << src) | (1 << dest)
 
     def undo(self, player, mv):
-        """Take back `mv`, which `player` has just played with play()."""
         src, dest, s = mv
         i = s if player == PLAYER_1 else 3 + s
         if src < 0:
@@ -240,42 +240,32 @@ class Engine:
 
     @staticmethod
     def to_move(mv):
-        """Convert an engine move (src, dest, size) to a helpers.Move."""
+        """Convert an engine move to a helpers.Move."""
         src, dest, s = mv
         return Move(None if src < 0 else (src >> 2, src & 3), (dest >> 2, dest & 3), s)
 
-
-# =====================================================================================
 # Evaluation and search (on the Engine)
-# =====================================================================================
 
 def open_lines(eng, all_lines):
-    """Return the lines that do not pass through the obstacle (the others can never be won)."""
+    """Return the lines that avoid the obstacle (the others can never be won)."""
     return tuple(m for m in all_lines if m & ~eng.free & FULL == 0)
 
 
 def order_moves(eng, lines, mover, moves):
-    """Return `moves` reordered so the likely best moves come first:
-    1. moves into a winning cell: the one missing cell of a line where `mover` has all others;
-    2. blocking moves: into the missing cell of the other player's such line, or onto one of
-       their pieces in it (covering it breaks the line);
-    3. every other move, in the order eng.moves() gave (larges first).
-    Ordering never changes the result of the search, only how fast it finds cutoffs:
-    a move that looks like a win or a block is still checked by the search.
-    """
+    """Put likely-best moves first so alpha-beta prunes more: wins, then blocks, then the rest."""
     t1, t2 = eng.tops()
     mine, theirs = (t1, t2) if mover == PLAYER_1 else (t2, t1)
     win_cells = 0
     block_cells = 0
     for m in lines:
         gap = m & ~mine
-        if gap and not gap & (gap - 1):       # exactly one cell missing for me
+        if gap and not gap & (gap - 1): # exactly one cell missing for me
             win_cells |= gap
         gap = m & ~theirs
-        if gap and not gap & (gap - 1):       # exactly one cell missing for them
-            block_cells |= m                  # the gap, and their pieces I could cover
+        if gap and not gap & (gap - 1): # exactly one cell missing for them
+            block_cells |= m
     if not (win_cells or block_cells):
-        return moves                          # nothing urgent: keep the order
+        return moves
     wins, blocks, rest = [], [], []
     for mv in moves:
         b = 1 << mv[1]
@@ -289,12 +279,11 @@ def order_moves(eng, lines, mover, moves):
 
 
 def wins_now(eng, lines, mover, me, them, all_l, all_ml):
-    """True if `mover`, who is to move, can complete a line with one move.
+    """True if `mover` can complete a line with one move.
 
-    me, them: the tops of the mover and of the other player; all_l: cells with a large piece;
-    all_ml: cells with a medium or large piece. The test is exact: a move that lifts a piece is
-    replayed, because lifting may uncover a line of the other player, who would then win.
+    Board moves are actually played, since lifting a piece can reveal an opponent line.
     """
+
     base = 0 if mover == PLAYER_1 else 3
     res, occ = eng.res, eng.occ
     for m in lines:
@@ -302,14 +291,13 @@ def wins_now(eng, lines, mover, me, them, all_l, all_ml):
             continue
         hole = m & ~me
         if hole & all_l:
-            continue                          # nothing covers a large
+            continue # a large can't be covered
         small_ok = not hole & (all_ml | them)         # the hole is empty
         medium_ok = not hole & all_ml                 # empty, or topped by a small
         if (res[base + 2] or (medium_ok and res[base + 1])
                 or (small_ok and res[base])):
-            return True                       # a placement uncovers nothing
+            return True # a placement from reserve fills the hole
         dest = hole.bit_length() - 1
-        # Any of my tops may move in, even one of the line if it hides another piece of mine.
         cands = [(occ[base + 2] & me, LARGE)]
         if medium_ok:
             cands.append((occ[base + 1] & me & ~all_l, MEDIUM))
@@ -329,13 +317,13 @@ def wins_now(eng, lines, mover, me, them, all_l, all_ml):
 
 
 def evaluate(eng, lines, player, opponent, mover):
-    """Score the position for `player`, with `mover` to move.
+    """Heuristic score for `player`, with `mover` to move.
 
-    1. If the mover has a winning move, the score is a proven win (WIN_SCORE).
-    2. Each line counts for a side unless it holds an enemy large, which cannot be covered.
-       The tables OPEN_LINE, COVER_S and COVER_M give its value.
-    3. Every top piece counts TOP[size].
+    1. If the side to move can win immediately, return +/-WIN_SCORE.
+    2. Each line scores for a side unless it holds an enemy large (which can't be covered).
+    3. Each visible piece scores TOP[size].
     """
+
     o = eng.occ
     all_l = o[2] | o[5]
     all_ml = o[1] | o[4] | all_l
@@ -370,12 +358,12 @@ def evaluate(eng, lines, player, opponent, mover):
 
 
 def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, deadline, tt):
-    """Alpha-beta search with a transposition table.
+    """Minimax with alpha-beta pruning and a transposition table.
 
-    tt maps eng.key(mover) -> (depth searched, score, EXACT/LOWER/UPPER, best move).
-    A stored score is reused only if it was searched at least as deep as needed now;
-    the stored best move is always tried first.
+    tt maps a position key to (depth, score, EXACT/LOWER/UPPER, best move). A stored score
+    is reused only if it was searched at least as deep; its best move is tried first.
     """
+
     if time.perf_counter() > deadline:
         raise SearchTimeout
     if depth == 0:
@@ -400,7 +388,7 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
     moves = eng.moves(mover)
 
     if not moves:
-        return -10000 if maximizing else 10000
+        return -WIN_SCORE if maximizing else WIN_SCORE
 
     # 2. Order the moves: wins, then blocks, then the rest; the stored best move goes first.
     moves = order_moves(eng, lines, mover, moves)
@@ -417,9 +405,9 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
             eng.play(mover, move)
             winner = eng.winner(mover)
             if winner == player:
-                score = 10000 + depth
+                score = WIN_SCORE + depth
             elif winner == opponent:
-                score = -10000 - depth
+                score = -WIN_SCORE - depth
             else:
                 score = alphabeta(eng, lines, depth-1, alpha, beta, False, player, opponent, deadline, tt)
             eng.undo(mover, move)
@@ -437,9 +425,9 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
             eng.play(mover, move)
             winner = eng.winner(mover)
             if winner == player:
-                score = 10000 + depth
+                score = WIN_SCORE + depth
             elif winner == opponent:
-                score = -10000 - depth
+                score = -WIN_SCORE - depth
             else:
                 score = alphabeta(eng, lines, depth-1, alpha, beta, True, player, opponent, deadline, tt)
             eng.undo(mover, move)
@@ -453,9 +441,9 @@ def alphabeta(eng, lines, depth, alpha, beta, maximizing, player, opponent, dead
 
     # 3. Store the result with what kind of score it is.
     if best <= alpha0:
-        flag = UPPER          # every move failed low: the true value is at most best
+        flag = UPPER
     elif best >= beta0:
-        flag = LOWER          # a cutoff: the true value is at least best
+        flag = LOWER
     else:
         flag = EXACT
     tt[key] = (depth, best, flag, best_move)
@@ -484,8 +472,8 @@ class StudentAgent(Agent):
         self.allow_moves = bool(constants.ALLOW_MOVES)
         self.win = get_win_table(int(constants.WIN_LENGTH))
         self.all_lines = line_masks(int(constants.WIN_LENGTH))
-        self.tt = {}                      # transposition table, kept for the whole game
-        self.history = {}
+        self.tt = {} # transposition table, kept across moves
+        self.history = {} # positions reached so far, to penalize repetition
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -509,14 +497,16 @@ class StudentAgent(Agent):
             try:
                 move, score = search_root(eng, lines, depth, player, opponent, deadline, self.tt, best_move, self.history)
             except SearchTimeout as t:
+                # Use the partial result only if it beat the previous best at this deeper depth.
                 if t.args and t.args[1] >= 1 and t.args[0] != best_move:
                     best_move = t.args[0]
                 break
             best_move = move
-            if score >= 9000:
+            if score >= 9000: # forced win found, no need to search deeper
                 break
             depth += 1
 
+        # Record the resulting position for the repetition penalty.
         eng = Engine(board, reserves, self.allow_moves, self.win)
         eng.play(player, best_move)
         k = eng.key(opponent)
